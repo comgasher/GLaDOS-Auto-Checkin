@@ -186,6 +186,20 @@ def main():
             msg = j.get("message", "")
             msg_lower = msg.lower()
 
+            repeat_keywords = [
+                "repeat",
+                "already",
+                "tomorrow",
+                "try tomorrow",
+                "please try",
+                "checkin repeats",
+                "duplicate",
+                "已签到",
+                "重复",
+                "明天",
+                "明日",
+            ]
+
             if "got" in msg_lower:
                 ok += 1
                 points_raw = j.get("points")
@@ -195,12 +209,12 @@ def main():
                     except (InvalidOperation, TypeError, ValueError):
                         points = str(points_raw)
                 status = "✅ 成功"
-            elif "repeat" in msg_lower or "already" in msg_lower:
+            elif any(keyword in msg_lower for keyword in repeat_keywords):
                 repeat += 1
                 status = "🔁 已签到"
             else:
                 fail += 1
-                status = "❌ 失败"
+                status = f"❌ 失败({msg or 'no message'})"
 
             # 状态接口（允许失败）
             s = session.get(STATUS_URL, headers=headers, timeout=TIMEOUT)
