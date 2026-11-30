@@ -29,3 +29,48 @@ jobs:
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
           BARK_KEY: ${{ secrets.BARK_KEY }}
           COOKIES: ${{ secrets.COOKIES }}
+
+  record-monthly-run:
+    name: Record monthly check-in run
+    needs: checkin
+    if: ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: monthly-checkin-record-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Commit the first run of this month
+        env:
+          CHECKIN_JOB_RESULT: ${{ needs.checkin.result }}
+        shell: bash
+        run: |
+          history_file='.github/checkin-history.md'
+          recorded_at=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M')
+          month=${recorded_at:0:7}
+
+          if [[ -f "$history_file" ]] && grep -Fq "| $month-" "$history_file"; then
+            echo "A check-in run has already been recorded for $month."
+            exit 0
+          fi
+
+          if [[ ! -f "$history_file" ]]; then
+            printf '%s\n' '# GLaDOS 签到运行记录' '' \
+              '| 记录时间（北京时间） | GitHub Actions 签到作业状态 | 运行记录 |' \
+              '| --- | --- | --- |' > "$history_file"
+          fi
+
+          printf '| %s | %s | [#%s](%s/%s/actions/runs/%s) |\n' \
+            "$recorded_at" "$CHECKIN_JOB_RESULT" "$GITHUB_RUN_NUMBER" \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$history_file"
+
+          git add -- "$history_file"
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Record GLaDOS check-in run for $month"
+          git push
