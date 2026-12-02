@@ -5,7 +5,6 @@ import random
 import requests
 from pypushdeer import PushDeer
 from decimal import Decimal, InvalidOperation
-from urllib.parse import quote
 
 
 CHECKIN_URL = "https://glados.cloud/api/user/checkin"
@@ -66,18 +65,20 @@ def push_bark(bark_key: str, title: str, content: str, click_url: str = ""):
     if not bark_key:
         return
 
-    url = f"https://api.day.app/{quote(bark_key)}/{quote(title)}/{quote(content)}"
-    params = {
+    payload = {
+        "device_key": bark_key,
+        "title": title,
+        "body": content,
         "icon": "https://glados.rocks/assets/favicon.ico",
         "group": "GLaDOS-Auto-Checkin",
         "level": "active",
-        "isArchive": "1",
+        "isArchive": 1,
     }
     if click_url:
-        params["url"] = click_url
+        payload["url"] = click_url
 
     try:
-        resp = requests.get(url, params=params, timeout=TIMEOUT)
+        resp = requests.post("https://api.day.app/push", json=payload, timeout=TIMEOUT)
         if resp.status_code == 200:
             result = resp.json()
             if result.get("code") == 200:
