@@ -9,12 +9,13 @@ from urllib.parse import quote
 
 
 CHECKIN_URL = "https://glados.cloud/api/user/checkin"
+CHECKIN_PAGE = "https://glados.cloud/console/checkin"
 STATUS_URL = "https://glados.cloud/api/user/status"
 POINTS_URL = "https://glados.cloud/api/user/points"
 
 HEADERS_BASE = {
     "origin": "https://glados.cloud",
-    "referer": "https://glados.cloud/console/checkin",
+    "referer": CHECKIN_PAGE,
     "user-agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -60,7 +61,7 @@ def push_serverchan(sendkey: str, title: str, content: str):
         print(f"⚠️ Server 酱推送异常: {e}")
 
 
-def push_bark(bark_key: str, title: str, content: str):
+def push_bark(bark_key: str, title: str, content: str, click_url: str = ""):
     """推送消息到 Bark"""
     if not bark_key:
         return
@@ -72,6 +73,8 @@ def push_bark(bark_key: str, title: str, content: str):
         "level": "active",
         "isArchive": "1",
     }
+    if click_url:
+        params["url"] = click_url
 
     try:
         resp = requests.get(url, params=params, timeout=TIMEOUT)
@@ -94,6 +97,7 @@ def push_all(
     title: str,
     content: str,
     bark_content: str = "",
+    bark_url: str = "",
 ):
     """推送到所有配置的服务"""
     # PushDeer 推送
@@ -106,7 +110,7 @@ def push_all(
 
     # Bark 推送
     if bark_key:
-        push_bark(bark_key, title, bark_content or content)
+        push_bark(bark_key, title, bark_content or content, click_url=bark_url)
     
     # 如果都没有配置，打印提醒
     if not sendkey_deer and not sendkey_sc and not bark_key:
@@ -115,9 +119,10 @@ def push_all(
 
 def safe_json(resp):
     try:
-        return resp.json()
-    except Exception:
+        payload = resp.json()
+    except ValueError:
         return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def get_total_points(session: requests.Session, headers: dict):
@@ -148,19 +153,21 @@ def format_points(value):
 
 
 def main():
-    # 获取推送密钥
     sendkey_deer = os.getenv("SENDKEY", "")
     sendkey_sc = os.getenv("SERVERCHAN_KEY", "")
     bark_key = os.getenv("BARK_KEY", "")
     cookies_env = os.getenv("COOKIES", "")
-    cookies = [c.strip() for c in cookies_env.split("&") if c.strip()]
+    cookies = [cookie.strip() for cookie in cookies_env.split("&") if cookie.strip()]
 
     if not cookies:
-        push_all(sendkey_deer, sendkey_sc, bark_key, "GLaDOS 签到", "❌ 未检测到 COOKIES")
-        return
+        message = "❌ 未检测到 COOKIES"
+        print(message)
+        push_all(sendkey_deer, sendkey_sc, bark_key, "GLaDOS 签到失败", message)
+        return 1
 
     session = requests.Session()
     ok = fail = repeat = 0
+    needs_verification = False
     lines = []
 
     for idx, cookie in enumerate(cookies, 1):
@@ -171,79 +178,85 @@ def main():
         points = "-"
         days = "-"
         gained = "?"
+        before_points = get_total_points(session, headers)
 
         try:
-            before_points = get_total_points(session, headers)
-
-            r = session.post(
+            response = session.post(
                 CHECKIN_URL,
                 headers=headers,
                 data=json.dumps(PAYLOAD),
                 timeout=TIMEOUT,
             )
-
-            j = safe_json(r)
-            msg = j.get("message", "")
-            msg_lower = msg.lower()
-
-            repeat_keywords = [
-                "repeat",
-                "already",
-                "tomorrow",
-                "try tomorrow",
-                "please try",
-                "checkin repeats",
-                "duplicate",
-                "已签到",
-                "重复",
-                "明天",
-                "明日",
-            ]
-
-            if "got" in msg_lower:
+        except requests.RequestException:
+            fail += 1
+            status = "❌ 签到请求失败"
+        else:
+            result = safe_json(response)
+            message = str(result.get("message") or "")
+            message_lower = message.lower()
+            if (
+                response.headers.get("cf-mitigated") == "challenge"
+                or "cloudflare verification failed" in message_lower
+            ):
+                needs_verification = True
+                fail += 1
+                status = "❌ 需在网页完成安全验证，本次未签到"
+            elif response.ok and "got" in message_lower:
                 ok += 1
-                points_raw = j.get("points")
+                status = "✅ 成功"
+                points_raw = result.get("points")
                 if points_raw is not None:
                     try:
                         points = format_points(Decimal(str(points_raw)))
                     except (InvalidOperation, TypeError, ValueError):
                         points = str(points_raw)
-                status = "✅ 成功"
-            elif any(keyword in msg_lower for keyword in repeat_keywords):
+            elif response.ok and any(
+                keyword in message_lower
+                for keyword in ("repeat", "already", "duplicate", "try tomorrow", "已签到", "重复", "明天", "明日")
+            ):
                 repeat += 1
                 status = "🔁 已签到"
             else:
                 fail += 1
-                status = f"❌ 失败({msg or 'no message'})"
+                status = f"❌ 失败({message or f'HTTP {response.status_code}'})"
 
-            # 状态接口（允许失败）
-            s = session.get(STATUS_URL, headers=headers, timeout=TIMEOUT)
-            sj = safe_json(s).get("data") or {}
-            email = sj.get("email", email)
-            if sj.get("leftDays") is not None:
-                days = f"{int(float(sj['leftDays']))} 天"
+        # 账户详情查询失败不影响已得到的签到结果。
+        try:
+            account = safe_json(session.get(STATUS_URL, headers=headers, timeout=TIMEOUT)).get("data")
+            if isinstance(account, dict):
+                email = account.get("email") or email
+                if account.get("leftDays") is not None:
+                    days = f"{int(float(account['leftDays']))} 天"
+        except (requests.RequestException, TypeError, ValueError, OverflowError):
+            pass
 
-            after_points = get_total_points(session, headers)
-            if before_points is not None and after_points is not None:
-                gained = format_points(after_points - before_points)
-                points = format_points(after_points)
+        after_points = get_total_points(session, headers)
+        if before_points is not None and after_points is not None:
+            gained = format_points(after_points - before_points)
+            points = format_points(after_points)
 
-        except Exception:
-            fail += 1
-            status = "❌ 异常"
-
+        print(f"{idx}. {status}")
         lines.append(f"{idx}. {email} | {status} | 总积分:{points} | 本次+{gained} | 剩余:{days}")
         time.sleep(random.uniform(1, 2))
 
-    title = f"GLaDOS 签到完成 ✅{ok} ❌{fail} 🔁{repeat}"
+    outcome = "需人工验证" if needs_verification else "结果"
+    title = f"GLaDOS 签到{outcome} ✅{ok} ❌{fail} 🔁{repeat}"
     content = "\n".join(lines)
+    if needs_verification:
+        content += f"\n\n请打开签到页完成验证：{CHECKIN_PAGE}"
     bark_content = "📊 签到结果明细\n\n" + content
 
-    print(content)
-    
-    # 推送消息到所有服务
-    push_all(sendkey_deer, sendkey_sc, bark_key, title, content, bark_content=bark_content)
+    push_all(
+        sendkey_deer,
+        sendkey_sc,
+        bark_key,
+        title,
+        content,
+        bark_content=bark_content,
+        bark_url=CHECKIN_PAGE if needs_verification else "",
+    )
+    return 1 if fail else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
